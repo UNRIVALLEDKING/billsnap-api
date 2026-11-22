@@ -96,6 +96,36 @@ const confirmLine = z.object({
     .transform((s) => s.toLowerCase())
     .nullable()
     .optional(),
+  // The size as typed (B10): 1 line unit is pack_qty pack_qty_unit, and 1 piece is each_qty each_qty_unit.
+  pack_qty: num(8, 6)
+    .refine((s) => dec(s).gt(0), "pack_qty must be greater than 0")
+    .nullable()
+    .optional(),
+  each_qty: num(8, 6)
+    .refine((s) => dec(s).gt(0), "each_qty must be greater than 0")
+    .nullable()
+    .optional(),
+  each_qty_unit: z
+    .string()
+    .trim()
+    .min(1)
+    .max(20)
+    .transform((s) => s.toLowerCase())
+    .nullable()
+    .optional(),
+  // With product_id: that SKU under another spelling (B10); ignored when the name already is a SKU's.
+  same_sku: z.boolean().optional(),
+  // Edit only: the line's id in the bill view, so an untouched line keeps its size. Any other is ignored.
+  line_id: z.string().max(100).nullable().optional(),
+  // The item unit stock_factor was worked out in (B9); 409 stock_unit_changed when it no longer is.
+  stock_unit: z
+    .string()
+    .trim()
+    .min(1)
+    .max(20)
+    .transform((s) => s.toLowerCase())
+    .nullable()
+    .optional(),
 });
 
 const isRealDate = (s: string) => {
@@ -159,6 +189,12 @@ const confirmInput = (b: z.infer<typeof confirmBody>): ConfirmInput => ({
     stockFactor: l.stock_factor ?? null,
     saveSpec: l.save_spec ?? false,
     packQtyUnit: l.pack_qty_unit ?? null,
+    stockUnit: l.stock_unit ?? null,
+    packQty: l.pack_qty ?? null,
+    eachQty: l.each_qty ?? null,
+    eachQtyUnit: l.each_qty_unit ?? null,
+    sameSku: l.same_sku ?? false,
+    lineId: l.line_id ?? null,
   })),
   charges: b.charges?.map((c) => ({
     id: c.id ?? crypto.randomUUID(),

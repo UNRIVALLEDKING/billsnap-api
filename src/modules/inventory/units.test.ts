@@ -142,3 +142,37 @@ describe("line conversion with party specs (CUSTOMER_SPECS_PLAN B7)", () => {
     expect(lineStockFactor("box", "kg", [], { ...flipkart, packUnit: "crate" })).toBeNull();
   });
 });
+
+describe("line conversion order (CUSTOMER_SPECS_PLAN B9)", () => {
+  const r = (x: ReturnType<typeof lineStockFactor>) => (x ? [x.factor.toFixed(), x.source] : null);
+  const spec = (packUnit: string, packQty: string, packQtyUnit: string) => ({
+    packUnit,
+    packQty,
+    packQtyUnit,
+  });
+
+  test("for a non-measure, the party spec comes before same and built-in", () => {
+    expect(r(lineStockFactor("pcs", "pcs", [], spec("pcs", "6", "pcs")))).toEqual([
+      "6",
+      "customer",
+    ]);
+    expect(r(lineStockFactor("dozen", "pcs", [], spec("dozen", "10", "pcs")))).toEqual([
+      "10",
+      "customer",
+    ]);
+    expect(
+      r(lineStockFactor("pcs", "pcs", [{ unit: "kg", perUnit: "4" }], spec("pcs", "200", "g"))),
+    ).toEqual(["0.8", "customer"]);
+  });
+
+  test("a measure takes a spec only without a built-in factor", () => {
+    expect(r(lineStockFactor("g", "kg", [], spec("g", "5", "kg")))).toEqual(["0.001", "builtin"]);
+    expect(r(lineStockFactor("kg", "pcs", [], spec("kg", "4", "pcs")))).toEqual(["4", "customer"]);
+  });
+
+  test("typed units are names, never object keys", () => {
+    expect(getUnitType("constructor")).toBe("unknown");
+    expect(builtinFactor("constructor", "__proto__")).toBeNull();
+    expect(stockFactor("punnet", "punnet", [])?.toFixed()).toBe("1");
+  });
+});

@@ -68,9 +68,19 @@ export function normalizeUnit(raw: string | null | undefined): string {
   return cleaned;
 }
 
+// Units can be typed by hand, so a name like "constructor" must not find the object's own members.
+const unitDef = (unit: string): UnitDef | undefined =>
+  Object.hasOwn(UNIT_MAP, unit) ? UNIT_MAP[unit] : undefined;
+
 export function getUnitType(unitStr: string): UnitType {
   const u = normalizeUnit(unitStr);
-  return UNIT_MAP[u]?.type ?? "unknown";
+  return unitDef(u)?.type ?? "unknown";
+}
+
+/** Weight or volume (docs/CUSTOMER_SPECS_PLAN.md B9). */
+export function isMeasureUnit(unit: string | null | undefined): boolean {
+  const type = getUnitType(normalizeUnit(unit));
+  return type === "weight" || type === "volume";
 }
 
 /**
@@ -90,8 +100,8 @@ export function convertUnit(
 
   if (from === to) return q;
 
-  const defFrom = UNIT_MAP[from];
-  const defTo = UNIT_MAP[to];
+  const defFrom = unitDef(from);
+  const defTo = unitDef(to);
 
   if (!defFrom || !defTo || defFrom.type !== defTo.type) {
     // Incompatible or custom unit: cannot convert automatically, return as-is
@@ -122,8 +132,8 @@ export function builtinFactor(
   const from = normalizeUnit(fromRaw);
   const to = normalizeUnit(toRaw);
   if (from === to) return new Decimal(1);
-  const a = UNIT_MAP[from];
-  const b = UNIT_MAP[to];
+  const a = unitDef(from);
+  const b = unitDef(to);
   if (!a || !b || a.type !== b.type || CONTAINERS.has(from) || CONTAINERS.has(to)) return null;
   return a.toBase.div(b.toBase);
 }
@@ -154,10 +164,19 @@ export function stockFactor(
   return null;
 }
 
-// ---- Line conversion with party pack specs (docs/CUSTOMER_SPECS_PLAN.md B7) ---------------------------
+// ---- Line conversion with party pack specs (docs/CUSTOMER_SPECS_PLAN.md B7, B9) -----------------------
 
-/** A party product's pack size: 1 `packUnit` holds `packQty` `packQtyUnit` (1 box = 0.2 kg). */
-export type PackSpec = { packUnit: string; packQty: string; packQtyUnit: string };
+/**
+ * A SKU's size for one line unit: 1 `packUnit` holds `packQty` `packQtyUnit` (1 box = 0.2 kg), and 1 piece
+ * of it is `eachQty` `eachQtyUnit` (B10), for when the size and the stock unit are different kinds.
+ */
+export type PackSpec = {
+  packUnit: string;
+  packQty: string;
+  packQtyUnit: string;
+  eachQty?: string | null | undefined;
+  eachQtyUnit?: string | null | undefined;
+};
 
 /**
  * Where a line's stock factor came from: same unit, built-in, the party's pack spec ("customer", for
@@ -172,34 +191,116 @@ export type FactorSource = "same" | "builtin" | "customer" | "item" | "manual";
  */
 export const STORED_SOURCES: ReadonlySet<string> = new Set<FactorSource>(["customer", "manual"]);
 
-/** Stock units in 1 pack of `spec`, or null when its qty unit doesn't convert to the stock unit. */
+export type LineFactorFound = { factor: Decimal; source: FactorSource };
+
+/**
+ * Stock units in 1 pack of `spec` (docs/CUSTOMER_SPECS_PLAN.md B10): built-in; else through the SKU's
+ * piece (6 pcs of 200 g is 1.2 kg, 2 kg of 250 g pieces is 8 pcs); else by the item's own units. Null
+ * when none converts.
+ */
 export function specFactor(
   spec: PackSpec,
   stockUnit: string,
   itemUnits: readonly ItemUnitFactor[],
 ): Decimal | null {
-  const inner = stockFactor(spec.packQtyUnit, stockUnit, itemUnits);
-  return inner ? dec(spec.packQty).mul(inner) : null;
+  const qty = dec(spec.packQty);
+  const { packQtyUnit: unit, eachQty, eachQtyUnit } = spec;
+  const direct = builtinFactor(unit, stockUnit);
+  if (direct) return qty.mul(direct);
+  if (eachQty && eachQtyUnit && dec(eachQty).gt(0)) {
+    const pieces = builtinFactor(unit, "pcs");
+    const eachInStock = builtinFactor(eachQtyUnit, stockUnit);
+    if (pieces && eachInStock) return qty.mul(pieces).mul(dec(eachQty)).mul(eachInStock);
+    const inEachUnit = builtinFactor(unit, eachQtyUnit);
+    const pieceInStock = builtinFactor("pcs", stockUnit);
+    if (inEachUnit && pieceInStock) return qty.mul(inEachUnit).div(dec(eachQty)).mul(pieceInStock);
+  }
+  const inner = stockFactor(unit, stockUnit, itemUnits);
+  return inner ? qty.mul(inner) : null;
+}
+
+/** Why a piece size can't be used, or null: it needs both parts, and a unit other than pieces. */
+export function eachProblem(
+  eachQty: string | null | undefined,
+  eachQtyUnit: string | null | undefined,
+): string | null {
+  if ((eachQty == null) !== (eachQtyUnit == null)) return "each_qty and each_qty_unit go together";
+  if (eachQtyUnit != null && builtinFactor(eachQtyUnit, "pcs")) {
+    return "each_qty_unit is the size of 1 piece, so it can't be pieces";
+  }
+  return null;
 }
 
 /**
- * The stock factor of a bill line, in order: 1. same unit; 2. built-in; 3. the line's party product
- * spec when its pack unit is the line unit; 4. the item's own units. Null when unknown.
+ * Why a size can't be saved, or null. Any unit takes one, also in itself (1 pcs = 6 pcs), except a measure
+ * that converts built-in to the stock unit. A measure said in its own kind is only valid as that same
+ * amount with a piece size (1 kg = 1 kg, 1 piece = 250 g, on an item in pcs).
+ */
+export function sizeProblem(spec: PackSpec, stockUnit: string | null): string | null {
+  const piece = eachProblem(spec.eachQty, spec.eachQtyUnit);
+  if (piece) return piece;
+  const unit = normalizeUnit(spec.packUnit);
+  const fixed = `1 ${unit} has a fixed size; it can't take a pack size`;
+  if (stockUnit !== null && !takesSpec(unit, stockUnit)) return fixed;
+  if (takesSpec(unit, spec.packQtyUnit)) return null;
+  const always = builtinFactor(unit, spec.packQtyUnit);
+  const itself = always !== null && dec(spec.packQty).minus(always).abs().lte("0.000001");
+  return itself && spec.eachQty != null ? null : fixed;
+}
+
+/**
+ * Whether 1 `unit` can be given a size in `inUnit`: a measure can't when the two already convert (1 g is
+ * always 0.001 kg), so a kg line takes a party spec on an item counted in pcs but not on one in g.
+ */
+export function takesSpec(unit: string, inUnit: string): boolean {
+  return !(isMeasureUnit(unit) && builtinFactor(unit, inUnit));
+}
+
+/**
+ * The stock factor of a line being reviewed or confirmed, in order (B9): 1. a measure by its built-in
+ * factor; 2. the line's party product spec when its pack unit is the line unit; 3. same unit; 4. built-in;
+ * 5. the item's own units. Null when unknown, and when the party's spec can't convert but 3 or 4 would
+ * count 1 to 1 against it. For lines already confirmed use confirmedLineFactor.
  */
 export function lineStockFactor(
   fromRaw: string | null | undefined,
   stockUnit: string,
   itemUnits: readonly ItemUnitFactor[],
   spec: PackSpec | null,
-): { factor: Decimal; source: FactorSource } | null {
+): LineFactorFound | null {
   const from = normalizeUnit(fromRaw);
-  if (from === normalizeUnit(stockUnit)) return { factor: new Decimal(1), source: "same" };
   const builtin = builtinFactor(from, stockUnit);
-  if (builtin) return { factor: builtin, source: "builtin" };
-  if (spec && normalizeUnit(spec.packUnit) === from) {
+  const standard: LineFactorFound | null = builtin
+    ? { factor: builtin, source: from === normalizeUnit(stockUnit) ? "same" : "builtin" }
+    : null;
+  if (spec && normalizeUnit(spec.packUnit) === from && takesSpec(from, stockUnit)) {
     const f = specFactor(spec, stockUnit, itemUnits);
     if (f?.gt(0)) return { factor: f, source: "customer" };
+    // "1 pcs = 200 g" on an item in pcs with no weight: 1 to 1 would contradict the party's size.
+    if (standard) return null;
   }
+  if (standard) return standard;
   const own = stockFactor(from, stockUnit, itemUnits);
   return own ? { factor: own, source: "item" } : null;
+}
+
+/**
+ * The stock factor of a confirmed line, as replay counts it. Nothing decided on review is applied again:
+ * - a party spec or review choice stored on the line is kept as it was confirmed;
+ * - a same, built-in or item factor follows today's item units, never a spec saved later;
+ * - a line confirmed before factors were stored keeps the order it was confirmed under (B7): same and
+ *   built-in before the party's spec.
+ */
+export function confirmedLineFactor(
+  line: { unit: string; stockFactor: string | null; stockFactorSource: string | null },
+  stockUnit: string,
+  itemUnits: readonly ItemUnitFactor[],
+  spec: PackSpec | null,
+): LineFactorFound | null {
+  const { unit, stockFactor: stored, stockFactorSource: source } = line;
+  if (stored != null && source && STORED_SOURCES.has(source)) {
+    return { factor: dec(stored), source: source as FactorSource };
+  }
+  const specCounts = source == null && !builtinFactor(unit, stockUnit);
+  return lineStockFactor(unit, stockUnit, itemUnits, specCounts ? spec : null);
 }

@@ -2,12 +2,12 @@ import { and, asc, eq, inArray } from "drizzle-orm";
 import type { Executor } from "../../platform/db/client";
 import { dec, fmt } from "../../shared/money";
 import { vendors } from "../catalog/catalog.schema";
-import { loadPackSpecs } from "../catalog/catalog.service";
+import { loadPackSpecs, type PackSizeView, packSizeFor, packSizeView } from "../catalog/pack-specs";
 import { masterProducts } from "../inventory/inventory.schema";
 import { loadItemUnits } from "../inventory/inventory.service";
-import { type FactorSource, lineStockFactor } from "../inventory/units";
+import { confirmedLineFactor, type FactorSource, normalizeUnit } from "../inventory/units";
 import { billFiles, billLineItems, bills, type ExtractedParties } from "./bills.schema";
-import { nameSuggestion } from "./name-spec";
+import { movesStock, nameSuggestion, reviewLine } from "./name-spec";
 
 export type ChargeView = {
   id: string;
@@ -86,13 +86,18 @@ export type LineView = {
   stock_factor_source: FactorSource | null;
   /** quantity x stock_factor, in the item's stock unit (3 dp); null when either is unknown. */
   stock_qty: string | null;
-  /** The pack spec of this line's party product (its customer or vendor), or null. */
-  suggested_spec: { pack_unit: string; pack_qty: string; pack_qty_unit: string } | null;
+  /** The size of this line's unit for its SKU (party + name + unit, B10), else one from the name, or null. */
+  suggested_spec: PackSizeView | null;
   /**
    * Where suggested_spec came from: "party" (the party product's spec), "name" (a size read from the item
    * name, only when the party has none; the app applies it by sending stock_factor), or null.
    */
   suggested_spec_source: "party" | "name" | null;
+  /**
+   * True on a line under review whose name has a size a person must answer (B9): stock_factor, its source
+   * and stock_qty are then null and suggested_spec is that size. False on every other line.
+   */
+  size_check: boolean;
   /** "goods", or "credit": deducted for an earlier bill; its amount comes off the total. */
   line_kind: "goods" | "credit";
   /** Credit only (true on goods lines): it was in stock and went back as a purchase_return. */
@@ -142,7 +147,8 @@ export async function loadBillViews(
     for (const v of vs) names.set(v.id, v.name);
   }
 
-  const factorOf = await lineFactorPreview(x, businessId, lines);
+  const reviewing = new Set(rows.flatMap((b) => (b.status === "needs_review" ? [b.id] : [])));
+  const factorOf = await lineFactorPreview(x, businessId, lines, reviewing);
 
   const byId = new Map(rows.map((b) => [b.id, b]));
   const out: BillView[] = [];
@@ -225,8 +231,17 @@ export async function loadBillViews(
 
 type LineRow = typeof billLineItems.$inferSelect;
 
-/** The B7 fields of each line: its stock factor (stored, else today's rule), stock qty and party spec. */
-async function lineFactorPreview(x: Executor, businessId: string, lines: LineRow[]) {
+/**
+ * The B7 and B9 fields of each line: its stock factor, stock qty, size check and suggested spec. A line
+ * under review shows what confirm would decide now (a factor left from an earlier confirm is not used);
+ * any other line shows its stored factor, else what replay counts.
+ */
+async function lineFactorPreview(
+  x: Executor,
+  businessId: string,
+  lines: LineRow[],
+  reviewing: ReadonlySet<string>,
+) {
   const specs = await loadPackSpecs(
     x,
     businessId,
@@ -251,41 +266,59 @@ async function lineFactorPreview(x: Executor, businessId: string, lines: LineRow
 
   return (l: LineRow) => {
     const productId = l.productId ?? l.suggestedProductId;
-    const spec = productId ? (specs.get(productId) ?? null) : null;
-    const suggested_spec = spec
-      ? {
-          pack_unit: spec.packUnit,
-          pack_qty: dec(spec.packQty).toFixed(),
-          pack_qty_unit: spec.packQtyUnit,
-        }
-      : null;
+    const spec = packSizeFor(specs, productId, l.unit);
     let factor: string | null = null;
     let source: FactorSource | null = null;
     const item = items.find((i) => i.id === l.masterProductId);
-    let suggested = suggested_spec;
+    let suggested = spec ? packSizeView(spec) : null;
     let suggestedSource: "party" | "name" | null = spec ? "party" : null;
-    if (!spec && item && l.stockFactor == null) {
+    const underReview = reviewing.has(l.billId);
+    const stored = underReview ? null : l.stockFactor;
+    const own = item
+      ? (unitsOf.get(item.id) ?? []).map((r) => ({ unit: r.unit, perUnit: r.perUnit }))
+      : [];
+    if (!spec && item && stored == null) {
       const byName = nameSuggestion({
         description: l.descriptionRaw,
         lineUnit: l.unit,
         stockUnit: item.standardUnit,
-        itemUnits: (unitsOf.get(item.id) ?? []).map((r) => ({ unit: r.unit, perUnit: r.perUnit })),
+        itemUnits: own,
         partySpec: null,
       });
       if (byName) {
-        suggested = byName;
+        suggested = { ...byName, each_qty: null, each_qty_unit: null };
         suggestedSource = "name";
       }
     }
-    if (item && l.stockFactor != null) {
-      factor = l.stockFactor;
+    let sizeCheck = false;
+    if (item && stored != null) {
+      factor = stored;
       source = (l.stockFactorSource as FactorSource | null) ?? null;
     } else if (item) {
-      const own = (unitsOf.get(item.id) ?? []).map((r) => ({ unit: r.unit, perUnit: r.perUnit }));
-      const found = lineStockFactor(l.unit, item.standardUnit, own, spec);
+      const { found, nameSize } = underReview
+        ? reviewLine({
+            description: l.descriptionRaw,
+            lineUnit: l.unit,
+            stockUnit: item.standardUnit,
+            itemUnits: own,
+            partySpec: spec,
+            movesStock: movesStock(l),
+          })
+        : { found: confirmedLineFactor(l, item.standardUnit, own, spec), nameSize: null };
       if (found) {
         factor = fmt(found.factor, 6);
         source = found.source;
+      }
+      if (nameSize) {
+        sizeCheck = true;
+        suggested = {
+          pack_unit: normalizeUnit(l.unit),
+          pack_qty: nameSize.qty,
+          pack_qty_unit: nameSize.unit,
+          each_qty: null,
+          each_qty_unit: null,
+        };
+        suggestedSource = "name";
       }
     }
     return {
@@ -294,6 +327,7 @@ async function lineFactorPreview(x: Executor, businessId: string, lines: LineRow
       stock_qty: factor === null ? null : fmt(dec(l.quantity).mul(dec(factor)), 3),
       suggested_spec: suggested,
       suggested_spec_source: suggestedSource,
+      size_check: sizeCheck,
     };
   };
 }

@@ -95,6 +95,8 @@ type Line = {
   packs?: string;
   kind?: "goods" | "credit";
   inStock?: boolean;
+  /** The person's answer, stock units in 1 line unit. */
+  factor?: string;
 };
 
 const lineBody = (l: Line) => ({
@@ -116,6 +118,7 @@ const lineBody = (l: Line) => ({
   ...(l.packs ? { pack_count: l.packs, pack_unit: "box" } : {}),
   ...(l.kind ? { line_kind: l.kind } : {}),
   ...(l.inStock === undefined ? {} : { credit_in_stock: l.inStock }),
+  ...(l.factor ? { stock_factor: l.factor } : {}),
 });
 
 const post = (path: string, payload: unknown) =>
@@ -186,7 +189,15 @@ const goods17550 = (): Line[] => [
   { name: "Baby corn", item: items.corn as string, qty: "90", unit: "pcs", rate: "90", packs: "2" },
   { name: "Guava", item: items.guava as string, qty: "1", unit: "pcs", rate: "150" },
   { name: "Mamey", item: items.mamey as string, qty: "1", unit: "pcs", rate: "280" },
-  { name: "Imli 250g", item: items.imli as string, qty: "1", unit: "pcs", rate: "200" },
+  // The name says 250 g, so B9 asks: counted as a piece.
+  {
+    name: "Imli 250g",
+    item: items.imli as string,
+    qty: "1",
+    unit: "pcs",
+    rate: "200",
+    factor: "1",
+  },
 ];
 
 const confirmBody = (lines: Line[], extra: Record<string, unknown> = {}) => ({
@@ -205,6 +216,13 @@ const confirmBody = (lines: Line[], extra: Record<string, unknown> = {}) => ({
 
 describe("bill #17550 by boxes", () => {
   test("fees follow the 16 boxes; baby corn lands at 108.6111 per pcs", async () => {
+    const unanswered = goods17550().map(({ factor: _, ...line }) => line);
+    const asked = await post(`/v1/bills/${await newBill()}/confirm`, confirmBody(unanswered));
+    expect(asked.status).toBe(422);
+    expect(((await asked.json()) as Json).lines).toMatchObject([
+      { index: 9, reason: "size_in_name", name_size: { qty: "250", unit: "g" } },
+    ]);
+
     const res = await post(`/v1/bills/${await newBill()}/confirm`, confirmBody(goods17550()));
     expect(res.status).toBe(200);
     const bill = (await res.json()) as Json;

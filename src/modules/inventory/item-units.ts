@@ -1,11 +1,12 @@
 import Decimal from "decimal.js";
-import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import type { Executor } from "../../platform/db/client";
 import { AppError, notFound } from "../../platform/errors";
 import { newId } from "../../shared/ids";
 import { dec, fmt } from "../../shared/money";
 import { billLineItems, bills } from "../bills/bills.schema";
-import { inventoryTransactions, itemUnits, masterProducts } from "./inventory.schema";
+import { unitCost } from "../costing/average";
+import { inventoryTransactions, itemUnits, masterProducts, stockLots } from "./inventory.schema";
 import { replayItems } from "./replay";
 import {
   builtinFactor,
@@ -23,8 +24,8 @@ import {
 
 const PER_UNIT_DP = 6;
 
-async function lockItem(db: Executor, businessId: string, id: string) {
-  const [prod] = await db
+const itemQuery = (db: Executor, businessId: string, id: string) =>
+  db
     .select({
       id: masterProducts.id,
       displayName: masterProducts.displayName,
@@ -32,8 +33,16 @@ async function lockItem(db: Executor, businessId: string, id: string) {
       reorderLevel: masterProducts.reorderLevel,
     })
     .from(masterProducts)
-    .where(and(eq(masterProducts.businessId, businessId), eq(masterProducts.id, id)))
-    .for("update");
+    .where(and(eq(masterProducts.businessId, businessId), eq(masterProducts.id, id)));
+
+export async function readItem(db: Executor, businessId: string, id: string) {
+  const [prod] = await itemQuery(db, businessId, id);
+  if (!prod) throw notFound("master_product");
+  return prod;
+}
+
+export async function lockItem(db: Executor, businessId: string, id: string) {
+  const [prod] = await itemQuery(db, businessId, id).for("update");
   if (!prod) throw notFound("master_product");
   return prod;
 }
@@ -111,7 +120,9 @@ export async function deleteItemUnit(
 /**
  * Learns pack sizes from a confirmed purchase line that has a pack count and a quantity in a unit the
  * item converts from: 4 box and 150 kg of cucumber (counted in kg) gives box -> 37.5. Saved as
- * 'suggested' and approximate; a 'user' row is never replaced.
+ * 'suggested' and approximate; a 'user' row is never replaced. A line counted by a size of its own (a
+ * party spec or review choice that isn't the item's conversion) teaches nothing: the item's units apply
+ * to every party.
  */
 export async function learnPackSizes(
   db: Executor,
@@ -122,6 +133,8 @@ export async function learnPackSizes(
     unit: string;
     packCount: string | null;
     packUnit: string | null;
+    /** The factor the line was counted with. */
+    stockFactor: string | null;
   }>,
 ): Promise<void> {
   for (const l of lines) {
@@ -146,7 +159,7 @@ export async function learnPackSizes(
       prod.standardUnit,
       own.filter((r) => r.unit !== packUnit),
     );
-    if (!factor) continue;
+    if (!factor || (l.stockFactor !== null && fmt(factor, PER_UNIT_DP) !== l.stockFactor)) continue;
     const perUnit = fmt(qty.mul(factor).div(packs), PER_UNIT_DP);
     if (!dec(perUnit).gt(0)) continue;
     await db
@@ -166,6 +179,116 @@ export async function learnPackSizes(
         setWhere: eq(itemUnits.source, "suggested"),
       });
   }
+}
+
+// ---- what every unit change does -------------------------------------------------------------------
+
+const tooSmall = () =>
+  new AppError(
+    "validation_failed",
+    422,
+    "That size rounds stock that was paid for down to zero, so its cost would be lost",
+  );
+
+/** Lines of bills not confirmed drop their factor: review works it out again in the new unit. */
+export async function clearUnreviewedFactors(
+  db: Executor,
+  businessId: string,
+  masterProductId: string,
+): Promise<void> {
+  await db
+    .update(billLineItems)
+    .set({ stockFactor: null, stockFactorSource: null })
+    .where(
+      and(
+        eq(billLineItems.businessId, businessId),
+        eq(billLineItems.masterProductId, masterProductId),
+        inArray(
+          billLineItems.billId,
+          db
+            .select({ id: bills.id })
+            .from(bills)
+            .where(and(eq(bills.businessId, businessId), ne(bills.status, "confirmed"))),
+        ),
+      ),
+    );
+}
+
+/**
+ * Rewrites manual movements and their lots in the new unit (`perOld` new units are in 1 old one), so a
+ * replay needs nothing but the rows. A costed inflow keeps its total: value_delta is not touched.
+ */
+export async function convertManualMovements(
+  db: Executor,
+  businessId: string,
+  masterProductId: string,
+  perOld: Decimal,
+): Promise<void> {
+  const lots = await db
+    .select({ id: stockLots.id, qty: stockLots.qty, baseUnitCost: stockLots.baseUnitCost })
+    .from(inventoryTransactions)
+    .innerJoin(stockLots, eq(inventoryTransactions.lotId, stockLots.id))
+    .where(
+      and(
+        eq(inventoryTransactions.businessId, businessId),
+        eq(inventoryTransactions.masterProductId, masterProductId),
+        eq(stockLots.businessId, businessId),
+        isNull(inventoryTransactions.billId),
+      ),
+    );
+  for (const lot of lots) {
+    const qty = fmt(dec(lot.qty).mul(perOld), 3);
+    const baseUnitCost = unitCost(dec(lot.qty).mul(dec(lot.baseUnitCost)), qty);
+    if (baseUnitCost === null) throw tooSmall();
+    await db
+      .update(stockLots)
+      .set({ qty, baseUnitCost })
+      .where(and(eq(stockLots.id, lot.id), eq(stockLots.businessId, businessId)));
+  }
+  await db
+    .update(inventoryTransactions)
+    .set({
+      deltaWeight: sql`round(${inventoryTransactions.deltaWeight} * ${perOld.toFixed()}::numeric, 3)`,
+    })
+    .where(
+      and(
+        eq(inventoryTransactions.businessId, businessId),
+        eq(inventoryTransactions.masterProductId, masterProductId),
+        isNull(inventoryTransactions.billId),
+      ),
+    );
+}
+
+/** Replays an item in its new unit; refuses a change that leaves a paid purchase without its lot. */
+export async function replayChangedUnit(
+  db: Executor,
+  businessId: string,
+  masterProductId: string,
+): Promise<void> {
+  await replayItems(db, businessId, [masterProductId]);
+  const [lost] = await db
+    .select({ id: billLineItems.id })
+    .from(billLineItems)
+    .innerJoin(bills, eq(billLineItems.billId, bills.id))
+    .leftJoin(
+      stockLots,
+      and(eq(stockLots.id, billLineItems.id), eq(stockLots.businessId, businessId)),
+    )
+    .where(
+      and(
+        eq(billLineItems.businessId, businessId),
+        eq(billLineItems.masterProductId, masterProductId),
+        eq(bills.businessId, businessId),
+        eq(bills.status, "confirmed"),
+        eq(bills.type, "purchase"),
+        eq(billLineItems.lineKind, "goods"),
+        gt(billLineItems.quantity, "0"),
+        isNotNull(billLineItems.landedCost),
+        isNull(stockLots.id),
+      ),
+    )
+    .limit(1);
+  if (lost) throw tooSmall();
 }
 
 /**
@@ -224,8 +347,11 @@ export async function changeStandardUnit(
   const stuck = new Set<string>();
   if (manual && !f) stuck.add(from);
   // A factor kept on a line (a party spec or review choice) is rescaled, which needs the old-to-new factor.
-  for (const { unit, stored } of lineUnits) {
-    if (stored ? !f : !toNew(unit)) stuck.add(normalizeUnit(unit));
+  // Between two units of one kind (kg and g) every line converts through the old unit.
+  if (!builtinFactor(from, to)) {
+    for (const { unit, stored } of lineUnits) {
+      if (stored ? !f : !toNew(unit)) stuck.add(normalizeUnit(unit));
+    }
   }
   if (stuck.size > 0) {
     const names = [...stuck].sort();
@@ -274,6 +400,7 @@ export async function changeStandardUnit(
     })
     .where(eq(masterProducts.id, masterProductId));
 
+  await clearUnreviewedFactors(db, businessId, masterProductId);
   if (f) {
     // Kept factors were "old units per 1 line unit"; now "new units per 1 line unit".
     await db
@@ -287,10 +414,10 @@ export async function changeStandardUnit(
           isNotNull(billLineItems.stockFactor),
         ),
       );
+    // Manual movements are stored in the stock unit: converted by the factor the old unit now has.
+    const perOld = builtinFactor(from, to) ?? dec(fmt(new Decimal(1).div(f), PER_UNIT_DP));
+    await convertManualMovements(db, businessId, masterProductId, perOld);
   }
 
-  // Manual movements are still stored in the old unit: replay converts them through it.
-  await replayItems(db, businessId, [masterProductId], {
-    manualUnits: new Map([[masterProductId, from]]),
-  });
+  await replayChangedUnit(db, businessId, masterProductId);
 }

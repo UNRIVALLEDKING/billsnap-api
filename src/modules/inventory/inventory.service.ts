@@ -23,6 +23,7 @@ import { billLineItems, bills } from "../bills/bills.schema";
 import { products, vendors } from "../catalog/catalog.schema";
 import { normalizeProductName } from "../catalog/normalize";
 import { breakEven, nextAverage, stockValue, unitCost } from "../costing/average";
+import type { NameSize } from "../extraction/size-from-name";
 import {
   feeDefinitions,
   inventoryTransactions,
@@ -168,14 +169,23 @@ export type UnitConversionLine = {
   party_name: string | null;
   /** That party's product for the line, whose pack spec can be saved; null when not saved yet. */
   product_id: string | null;
+  /** size_in_name: the name's size needs a person's answer (B9); no_factor: no conversion is known. */
+  reason: "size_in_name" | "no_factor";
+  /** The size in the name, with reason size_in_name; else null. */
+  name_size: NameSize | null;
 };
 
 /** 422: a quantity whose unit can't be turned into the item's stock unit. Never passed through. */
 export function unitConversionNeeded(lines: UnitConversionLine[]): AppError {
   const first = lines[0];
-  const what = first
-    ? `How many ${first.to_unit} are in 1 ${first.from_unit} of ${first.item_name}${first.party_name ? ` for ${first.party_name}` : ""}?`
-    : "A unit can't be converted";
+  let what = "A unit can't be converted";
+  if (first) {
+    const whose = first.party_name ? ` for ${first.party_name}` : "";
+    const size = first.name_size;
+    what = size
+      ? `The name says ${size.qty} ${size.unit}: what is 1 ${first.from_unit} of ${first.item_name}${whose}?`
+      : `How many ${first.to_unit} are in 1 ${first.from_unit} of ${first.item_name}${whose}?`;
+  }
   return new AppError("unit_conversion_needed", 422, what, {}, { lines });
 }
 
@@ -691,6 +701,8 @@ export async function recordStockIncrement(
         party_id: null,
         party_name: null,
         product_id: null,
+        reason: "no_factor",
+        name_size: null,
       },
     ]);
   }

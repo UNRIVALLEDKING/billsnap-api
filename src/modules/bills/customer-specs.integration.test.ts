@@ -297,6 +297,8 @@ describe("B7: item specs per customer", () => {
       pack_unit: "box",
       pack_qty: "0.25",
       pack_qty_unit: "kg",
+      each_qty: null,
+      each_qty_unit: null,
     });
 
     const b = await newBill("sale");
@@ -583,7 +585,13 @@ describe("B7: pack size suggested from the item name", () => {
       amount: "500",
     });
     const before = (await getJson(`/v1/bills/${id}`)).lines[0] as Json;
-    expect(before.suggested_spec).toEqual({ pack_unit: "pcs", pack_qty: "10", pack_qty_unit: "g" });
+    expect(before.suggested_spec).toEqual({
+      pack_unit: "pcs",
+      pack_qty: "10",
+      pack_qty_unit: "g",
+      each_qty: null,
+      each_qty_unit: null,
+    });
     expect(before.suggested_spec_source).toBe("name");
     expect(before.stock_factor).toBeNull();
 

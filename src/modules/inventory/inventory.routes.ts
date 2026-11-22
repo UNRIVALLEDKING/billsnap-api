@@ -4,7 +4,7 @@ import type { AppEnv } from "../../app-env";
 import { requirePermission } from "../../http/policy";
 import { parseJsonBody, validationFailed } from "../../http/validate";
 import type { Database } from "../../platform/db/client";
-import { AppError } from "../../platform/errors";
+import { AppError, notFound } from "../../platform/errors";
 import { importTradeCatalogs, listTradeCatalogs } from "../../seed/trade-seeder";
 import { dec } from "../../shared/money";
 import { lockCatalog } from "../catalog/catalog.service";
@@ -28,6 +28,7 @@ import {
   wastageReport,
 } from "./inventory.service";
 import { changeStandardUnit, deleteItemUnit, setItemUnit } from "./item-units";
+import { applyUnitChange, previewUnitChange } from "./unit-change";
 
 const createMasterProductSchema = z.object({
   display_name: z.string().trim().min(1).max(200),
@@ -72,6 +73,31 @@ const unitParam = z.string().trim().toLowerCase().min(1).max(20);
 const parseUnitParam = (raw: string) => {
   const parsed = unitParam.safeParse(raw);
   if (!parsed.success) throw validationFailed("unit must be 1 to 20 characters");
+  return parsed.data;
+};
+
+// POST .../unit-change and its preview (docs/CUSTOMER_SPECS_PLAN.md B9).
+const sizeAnswer = z.object({
+  qty: z
+    .string()
+    .trim()
+    .regex(/^\d{1,8}(\.\d{1,6})?$/, "positive decimal string, up to 6 places")
+    .refine((s) => /[1-9]/.test(s), "must be more than 0"),
+  unit: unitParam,
+});
+const unitChangePreviewSchema = z.object({ standard_unit: unitParam });
+const unitChangeSchema = unitChangePreviewSchema.extend({
+  sizes: z
+    .array(sizeAnswer.extend({ key: z.string().min(1).max(100) }))
+    .max(5000)
+    .optional()
+    .default([]),
+  manual_size: sizeAnswer.nullable().optional(),
+});
+// An id that cannot be a UUID cannot exist: same answer as a missing one.
+const parseItemId = (raw: string) => {
+  const parsed = z.uuid().safeParse(raw);
+  if (!parsed.success) throw notFound("master_product");
   return parsed.data;
 };
 
@@ -337,6 +363,34 @@ export function inventoryRoutes(database: Database): Hono<AppEnv> {
       });
     });
 
+    return c.json({ master_product: product });
+  });
+
+  // What counting the item in another unit needs; writes nothing
+  app.post("/master-products/:id/unit-change/preview", async (c) => {
+    const business = c.get("business");
+    const id = parseItemId(c.req.param("id"));
+    const input = await parseJsonBody(unitChangePreviewSchema, c.req.raw);
+    const plan = await database.db.transaction(
+      (db) => previewUnitChange(db, business.id, id, input.standard_unit),
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
+    return c.json(plan);
+  });
+
+  // Count the item in another unit, with each party's size said
+  app.post("/master-products/:id/unit-change", async (c) => {
+    const business = c.get("business");
+    const id = parseItemId(c.req.param("id"));
+    const input = await parseJsonBody(unitChangeSchema, c.req.raw);
+    const product = await database.tx(async ({ db }) => {
+      await lockCatalog(db, business.id);
+      await applyUnitChange(db, business.id, id, input.standard_unit, {
+        sizes: input.sizes,
+        manual: input.manual_size ?? null,
+      });
+      return getMasterProduct(db, business.id, id);
+    });
     return c.json({ master_product: product });
   });
 

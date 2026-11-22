@@ -154,7 +154,7 @@ export const openApiDocument = {
       put: {
         summary: "Edit a Confirmed Bill",
         description:
-          "Same body as confirm. Rewrites the lines and costing, then rebuilds stock and sale profit of every item on the old and new lines in bill-date order.",
+          "Same body as confirm, plus an optional line_id per line. A line with the same party, name, unit and item and no new size keeps its stored stock factor and source. Rewrites the lines and costing, then rebuilds stock and sale profit of every item on the old and new lines in bill-date order.",
         security: [{ bearerAuth: [], businessHeader: [] }],
         parameters: [
           { name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } },
@@ -200,6 +200,37 @@ export const openApiDocument = {
         security: [{ bearerAuth: [], businessHeader: [] }],
         responses: {
           "201": { description: "Master product created." },
+        },
+      },
+    },
+    "/v1/inventory/master-products/{id}/unit-change/preview": {
+      post: {
+        summary: "Preview a Change of an Item's Stock Unit",
+        description:
+          "Body: standard_unit. Writes nothing. Lists the party sizes and the manual-stock size the change needs, and what it clears.",
+        security: [{ bearerAuth: [], businessHeader: [] }],
+        parameters: [
+          { name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } },
+        ],
+        responses: {
+          "200": { description: "from, to, groups, manual, units_cleared, reorder_level_cleared." },
+          "404": { description: "Master product not found." },
+        },
+      },
+    },
+    "/v1/inventory/master-products/{id}/unit-change": {
+      post: {
+        summary: "Change an Item's Stock Unit",
+        description:
+          "Body: standard_unit, sizes (key, qty, unit) and manual_size (qty, unit). All or nothing: saves each party's size on its lines and spec, then rebuilds the item.",
+        security: [{ bearerAuth: [], businessHeader: [] }],
+        parameters: [
+          { name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } },
+        ],
+        responses: {
+          "200": { description: "master_product in its new unit." },
+          "404": { description: "Master product not found." },
+          "422": { description: "unit_change_incomplete, or validation_failed." },
         },
       },
     },

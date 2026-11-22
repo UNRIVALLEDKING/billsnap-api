@@ -1,11 +1,11 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv } from "../../app-env";
-import { parseJsonBody } from "../../http/validate";
+import { parseJsonBody, validate } from "../../http/validate";
 import type { Database } from "../../platform/db/client";
 import { notFound } from "../../platform/errors";
-import { dec } from "../../shared/money";
 import {
+  clearProductSpec,
   listProducts,
   listVendors,
   type MergeInput,
@@ -41,16 +41,23 @@ const unitText = z
   .max(20)
   .transform((s) => s.toLowerCase());
 
-// "1 box = 200 g": pack_unit box, pack_qty "200", pack_qty_unit g (docs/CUSTOMER_SPECS_PLAN.md B7).
+const sizeQty = z
+  .string()
+  .trim()
+  .regex(/^\d{1,8}(\.\d{1,6})?$/, "expected a positive decimal string")
+  .refine((s) => /[1-9]/.test(s), "must be greater than 0");
+
+// "1 small box = 6 pcs, 1 piece = 200 g": pack_unit "small box", pack_qty "6", pack_qty_unit pcs, each_qty
+// "200", each_qty_unit g (docs/CUSTOMER_SPECS_PLAN.md B7, B10). It replaces that unit's size only.
 const specBody = z.object({
   pack_unit: unitText,
-  pack_qty: z
-    .string()
-    .trim()
-    .regex(/^\d{1,8}(\.\d{1,6})?$/, "expected a positive decimal string")
-    .refine((s) => dec(s).gt(0), "pack_qty must be greater than 0"),
+  pack_qty: sizeQty,
   pack_qty_unit: unitText,
+  each_qty: sizeQty.nullable().optional(),
+  each_qty_unit: unitText.nullable().optional(),
 });
+// Without pack_unit every size goes; an empty one is a mistake, never "all".
+const specQuery = z.object({ pack_unit: unitText.optional() });
 
 function mergeRoutes(
   database: Database,
@@ -105,13 +112,18 @@ export const productRoutes = (database: Database) => {
         packUnit: b.pack_unit,
         packQty: b.pack_qty,
         packQtyUnit: b.pack_qty_unit,
+        eachQty: b.each_qty,
+        eachQtyUnit: b.each_qty_unit,
       }),
     );
     return c.json(product);
   });
   routes.delete("/:id/spec", async (c) => {
     const id = productIdParam(c.req.param("id"));
-    const product = await database.tx(({ db }) => setProductSpec(db, c.var.business.id, id, null));
+    const q = validate(specQuery, c.req.query());
+    const product = await database.tx(({ db }) =>
+      clearProductSpec(db, c.var.business.id, id, q.pack_unit ?? null),
+    );
     return c.json(product);
   });
   routes.delete("/:id/aliases/:alias", async (c) => {

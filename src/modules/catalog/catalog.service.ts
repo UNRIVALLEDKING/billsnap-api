@@ -3,13 +3,21 @@ import type { Executor } from "../../platform/db/client";
 import { AppError, badRequest, notFound } from "../../platform/errors";
 import { isValidGstin } from "../../shared/gst";
 import { newId } from "../../shared/ids";
-import { dec, fmt } from "../../shared/money";
 import { billLineItems, bills } from "../bills/bills.schema";
 import { masterProducts } from "../inventory/inventory.schema";
 import { replayItems } from "../inventory/replay";
-import { normalizeUnit, type PackSpec } from "../inventory/units";
+import { type PackSpec, sizeProblem } from "../inventory/units";
 import { mergeEvents, productAliases, products, vendorAliases, vendors } from "./catalog.schema";
 import { normalizeProductName, normalizeVendorName } from "./normalize";
+import {
+  deletePackSpecs,
+  latestSize,
+  loadPackSpecs,
+  movePackSpecs,
+  type PackSizeView,
+  packSizeView,
+  savePackSpec,
+} from "./pack-specs";
 
 export type VendorView = { id: string; name: string; gstin: string | null; aliases: string[] };
 export type ProductView = {
@@ -19,10 +27,12 @@ export type ProductView = {
   unit: string | null;
   master_product_id: string | null;
   aliases: string[];
-  /** This party's pack size (docs/CUSTOMER_SPECS_PLAN.md B7): 1 pack_unit = pack_qty pack_qty_unit. */
+  /** The latest saved size, for apps that know one (B7): 1 pack_unit = pack_qty pack_qty_unit. */
   pack_unit: string | null;
   pack_qty: string | null;
   pack_qty_unit: string | null;
+  /** The SKU's size per invoice unit (docs/CUSTOMER_SPECS_PLAN.md B10). */
+  pack_sizes: PackSizeView[];
 };
 
 /** Serialises catalog writes per business (resolve on confirm, merges). Released at commit. */
@@ -69,7 +79,10 @@ export async function matchVendor(
   return a?.id ?? null;
 }
 
-/** Exact alias within the vendor. Returns a live product id or null. */
+/**
+ * Exact alias within the vendor; for a name with no letters or digits, which has no alias, the same name.
+ * Returns a live product id or null.
+ */
 export async function matchProduct(
   x: Executor,
   businessId: string,
@@ -77,7 +90,21 @@ export async function matchProduct(
   description: string,
 ): Promise<string | null> {
   const norm = normalizeProductName(description);
-  if (norm === "") return null;
+  if (norm === "") {
+    const [named] = await x
+      .select({ id: products.id })
+      .from(products)
+      .where(
+        and(
+          eq(products.businessId, businessId),
+          eq(products.vendorId, vendorId),
+          eq(products.nameNorm, description.trim().toLowerCase()),
+          isNull(products.mergedIntoId),
+        ),
+      )
+      .limit(1);
+    return named?.id ?? null;
+  }
   const [a] = await x
     .select({ id: products.id })
     .from(productAliases)
@@ -181,13 +208,21 @@ export async function resolveVendor(
   return { id, created };
 }
 
-/** Same rules for a product, scoped to its vendor. A product id from another vendor is ignored. */
+/**
+ * Which SKU a reviewed line is (docs/CUSTOMER_SPECS_PLAN.md B10):
+ * 1. the reviewed name's exact alias for that party always wins;
+ * 2. a name with no match is a new SKU, whatever product id came with the line;
+ * 3. except with `sameSku` ("same SKU, different spelling"): that product of the party is kept and learns
+ *    the name as an alias.
+ * An unlinked SKU takes the line's stock item; another business's item is never mapped.
+ */
 export async function resolveProduct(
   x: Executor,
   businessId: string,
   vendorId: string,
   input: {
     productId: string | null;
+    sameSku?: boolean | undefined;
     description: string;
     unit: string;
     hsnSac: string | null;
@@ -195,12 +230,10 @@ export async function resolveProduct(
   },
 ): Promise<{ id: string; masterProductId: string | null; created: boolean }> {
   const description = input.description.trim();
-  let id: string | null = null;
-  let masterProductId: string | null = input.masterProductId ?? null;
-
-  if (input.productId) {
-    const [p] = await x
-      .select({ id: products.id, masterProductId: products.masterProductId })
+  let id = await matchProduct(x, businessId, vendorId, description);
+  if (id === null && input.sameSku && input.productId) {
+    const [same] = await x
+      .select({ id: products.id })
       .from(products)
       .where(
         and(
@@ -211,25 +244,26 @@ export async function resolveProduct(
         ),
       )
       .limit(1);
-    if (p) {
-      id = p.id;
-      masterProductId ??= p.masterProductId;
-    }
+    id = same?.id ?? null;
   }
 
-  if (id === null) {
-    id = await matchProduct(x, businessId, vendorId, description);
-    if (id) {
-      const [existing] = await x
-        .select({ masterProductId: products.masterProductId })
-        .from(products)
-        .where(eq(products.id, id))
-        .limit(1);
-      masterProductId ??= existing?.masterProductId ?? null;
-    }
+  let linkTo: string | null = null;
+  if (input.masterProductId) {
+    const [item] = await x
+      .select({ id: masterProducts.id })
+      .from(masterProducts)
+      .where(
+        and(
+          eq(masterProducts.id, input.masterProductId),
+          eq(masterProducts.businessId, businessId),
+        ),
+      )
+      .limit(1);
+    linkTo = item?.id ?? null;
   }
 
   const created = id === null;
+  let linked: string | null = linkTo;
   if (id === null) {
     id = newId();
     await x.insert(products).values({
@@ -240,18 +274,26 @@ export async function resolveProduct(
       nameNorm: normalizeProductName(description) || description.toLowerCase(),
       hsnSac: input.hsnSac,
       unit: input.unit,
-      masterProductId,
+      masterProductId: linkTo,
     });
-  } else if (input.masterProductId && masterProductId !== input.masterProductId) {
-    await x
-      .update(products)
-      .set({ masterProductId: input.masterProductId, updatedAt: new Date() })
-      .where(eq(products.id, id));
-    masterProductId = input.masterProductId;
+  } else {
+    const [product] = await x
+      .select({ masterProductId: products.masterProductId })
+      .from(products)
+      .where(and(eq(products.id, id), eq(products.businessId, businessId)))
+      .limit(1);
+    linked = product?.masterProductId ?? null;
+    if (linkTo && linked === null) {
+      await x
+        .update(products)
+        .set({ masterProductId: linkTo, updatedAt: new Date() })
+        .where(and(eq(products.id, id), eq(products.businessId, businessId)));
+      linked = linkTo;
+    }
   }
 
   await addProductAlias(x, businessId, vendorId, id, description);
-  return { id, masterProductId, created };
+  return { id, masterProductId: input.masterProductId ?? linked, created };
 }
 
 export async function mapProductToMaster(
@@ -313,6 +355,7 @@ export async function listProducts(x: Executor, businessId: string): Promise<Pro
     .from(products)
     .where(and(eq(products.businessId, businessId), isNull(products.mergedIntoId)))
     .orderBy(asc(products.nameNorm), asc(products.id));
+  const sizes = await loadPackSpecs(x, businessId);
   const aliases = await x
     .select({
       productId: productAliases.productId,
@@ -335,103 +378,89 @@ export async function listProducts(x: Executor, businessId: string): Promise<Pro
           .map((a) => a.raw),
       ),
     ],
-    ...specView(p),
+    ...sizeFields(sizes.get(p.id)),
   }));
 }
 
-// ---- pack specs per party (docs/CUSTOMER_SPECS_PLAN.md B7) -------------------------------------------
+// ---- pack sizes per SKU (docs/CUSTOMER_SPECS_PLAN.md B7, B10) -----------------------------------------
 
-type SpecColumns = {
-  packUnit: string | null;
-  packQty: string | null;
-  packQtyUnit: string | null;
-};
-
-/** The spec fields of a product view; all null unless all three are set. */
-export function specView(p: SpecColumns): {
-  pack_unit: string | null;
-  pack_qty: string | null;
-  pack_qty_unit: string | null;
-} {
-  const spec = packSpecOf(p);
-  return spec
-    ? {
-        pack_unit: spec.packUnit,
-        pack_qty: dec(spec.packQty).toFixed(),
-        pack_qty_unit: spec.packQtyUnit,
-      }
-    : { pack_unit: null, pack_qty: null, pack_qty_unit: null };
+/** The size fields of a product view: every unit's size, and the latest in the fields B7 had. */
+function sizeFields(
+  sizes: Parameters<typeof latestSize>[0],
+): Pick<ProductView, "pack_unit" | "pack_qty" | "pack_qty_unit" | "pack_sizes"> {
+  const found = latestSize(sizes);
+  const latest = found && packSizeView(found);
+  return {
+    pack_unit: latest?.pack_unit ?? null,
+    pack_qty: latest?.pack_qty ?? null,
+    pack_qty_unit: latest?.pack_qty_unit ?? null,
+    pack_sizes: (sizes ?? []).map(packSizeView),
+  };
 }
 
-export function packSpecOf(p: SpecColumns): PackSpec | null {
-  return p.packUnit && p.packQty && p.packQtyUnit
-    ? { packUnit: p.packUnit, packQty: p.packQty, packQtyUnit: p.packQtyUnit }
-    : null;
-}
-
-/** Pack specs of `ids` (products that have one), by product id. */
-export async function loadPackSpecs(
-  x: Executor,
-  businessId: string,
-  ids: Iterable<string>,
-): Promise<Map<string, PackSpec>> {
-  const list = [...new Set(ids)];
-  const out = new Map<string, PackSpec>();
-  if (list.length === 0) return out;
-  const rows = await x
-    .select({
-      id: products.id,
-      packUnit: products.packUnit,
-      packQty: products.packQty,
-      packQtyUnit: products.packQtyUnit,
-    })
-    .from(products)
-    .where(and(eq(products.businessId, businessId), inArray(products.id, list)));
-  for (const r of rows) {
-    const spec = packSpecOf(r);
-    if (spec) out.set(r.id, spec);
-  }
-  return out;
-}
-
-/**
- * Sets (or with null, clears) a party product's pack spec. Bills already confirmed keep the factor they
- * were confirmed with; the product's stock item is replayed so lines confirmed before factors were
- * stored follow the new spec.
- */
-export async function setProductSpec(
-  x: Executor,
-  businessId: string,
-  productId: string,
-  spec: PackSpec | null,
-): Promise<ProductView> {
+async function lockSku(x: Executor, businessId: string, productId: string) {
   await lockCatalog(x, businessId);
-  const values = spec
-    ? {
-        packUnit: normalizeUnit(spec.packUnit),
-        packQty: fmt(spec.packQty, 6),
-        packQtyUnit: normalizeUnit(spec.packQtyUnit),
-      }
-    : { packUnit: null, packQty: null, packQtyUnit: null };
-  if (values.packUnit !== null && values.packUnit === values.packQtyUnit) {
-    throw invalid("pack_unit and pack_qty_unit must differ");
-  }
-  const [updated] = await x
-    .update(products)
-    .set({ ...values, updatedAt: new Date() })
+  const [product] = await x
+    .select({ masterProductId: products.masterProductId, stockUnit: masterProducts.standardUnit })
+    .from(products)
+    .leftJoin(
+      masterProducts,
+      and(
+        eq(masterProducts.id, products.masterProductId),
+        eq(masterProducts.businessId, businessId),
+      ),
+    )
     .where(
       and(
         eq(products.id, productId),
         eq(products.businessId, businessId),
         isNull(products.mergedIntoId),
       ),
-    )
-    .returning({ masterProductId: products.masterProductId });
-  if (!updated) throw notFound("Product not found");
-  if (updated.masterProductId) await replayItems(x, businessId, [updated.masterProductId]);
+    );
+  if (!product) throw notFound("Product not found");
+  return product;
+}
+
+/**
+ * After a size change: bills already confirmed keep the factor they were confirmed with; the product's
+ * stock item is replayed so lines confirmed before factors were stored follow their unit's size.
+ */
+async function afterSizeChange(
+  x: Executor,
+  businessId: string,
+  productId: string,
+  masterProductId: string | null,
+): Promise<ProductView> {
+  if (masterProductId) await replayItems(x, businessId, [masterProductId]);
   const view = (await listProducts(x, businessId)).find((p) => p.id === productId);
   if (!view) throw notFound("Product not found");
   return view;
+}
+
+/** Sets the size of one of a SKU's units; its other units keep theirs. */
+export async function setProductSpec(
+  x: Executor,
+  businessId: string,
+  productId: string,
+  spec: PackSpec,
+): Promise<ProductView> {
+  const product = await lockSku(x, businessId, productId);
+  const problem = sizeProblem(spec, product.stockUnit);
+  if (problem) throw invalid(problem);
+  await savePackSpec(x, businessId, productId, spec);
+  return afterSizeChange(x, businessId, productId, product.masterProductId);
+}
+
+/** Removes the size of `unit`, or with null every size of the SKU. */
+export async function clearProductSpec(
+  x: Executor,
+  businessId: string,
+  productId: string,
+  unit: string | null,
+): Promise<ProductView> {
+  const product = await lockSku(x, businessId, productId);
+  await deletePackSpecs(x, businessId, productId, unit);
+  return afterSizeChange(x, businessId, productId, product.masterProductId);
 }
 
 // ---- merges ------------------------------------------------------------------------------------------
@@ -556,6 +585,11 @@ export async function mergeVendors(
     }
   }
 
+  const collapsed = new Map<string, string[]>();
+  for (const [loser, survivor] of Object.entries(remap)) {
+    collapsed.set(survivor, [...(collapsed.get(survivor) ?? []), loser]);
+  }
+  for (const [survivor, losers] of collapsed) await movePackSpecs(x, businessId, survivor, losers);
   for (const [loser, survivor] of Object.entries(remap)) {
     await x
       .update(products)
@@ -634,6 +668,7 @@ export async function mergeProducts(
   if (found.some((p) => p.vendorId !== keep.vendorId)) {
     throw invalid("Products can only be merged within one vendor");
   }
+  await movePackSpecs(x, businessId, keepId, ids);
 
   await x
     .update(products)

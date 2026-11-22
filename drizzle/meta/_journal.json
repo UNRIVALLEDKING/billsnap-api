@@ -43,6 +43,20 @@
       "when": 1795125769330,
       "tag": "0005_medical_absorbing_man",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1795348566464,
+      "tag": "0006_product_pack_specs",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1795348567600,
+      "tag": "0007_backfill_product_pack_specs",
+      "breakpoints": true
     }
   ]
 }

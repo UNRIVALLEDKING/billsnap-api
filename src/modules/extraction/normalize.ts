@@ -154,8 +154,9 @@ const UNIT_MAP: Readonly<Record<string, string>> = {
 export function canonicalUnit(raw: string | null): { unit: string; known: boolean } {
   const key = (raw ?? "").toLowerCase().replace(/\s+/gu, " ").trim().replace(/\.$/, "");
   if (key === "") return { unit: "pcs", known: true };
-  if (key.length > 12 || !/^[\p{L}\p{M} .]+$/u.test(key)) return { unit: "pcs", known: false };
-  const mapped = UNIT_MAP[key];
+  // A typed unit ("styrofoam tray") may be up to 20 characters, as confirm takes it.
+  if (key.length > 20 || !/^[\p{L}\p{M} .]+$/u.test(key)) return { unit: "pcs", known: false };
+  const mapped = Object.hasOwn(UNIT_MAP, key) ? UNIT_MAP[key] : undefined;
   return mapped ? { unit: mapped, known: true } : { unit: key, known: false };
 }
 

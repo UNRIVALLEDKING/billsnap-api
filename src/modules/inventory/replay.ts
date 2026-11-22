@@ -3,7 +3,8 @@ import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import type { Executor } from "../../platform/db/client";
 import { dec, fmt } from "../../shared/money";
 import { billLineItems, bills } from "../bills/bills.schema";
-import { products, vendors } from "../catalog/catalog.schema";
+import { vendors } from "../catalog/catalog.schema";
+import { loadPackSpecs, packSizeFor } from "../catalog/pack-specs";
 import { saleProfit } from "../costing/average";
 import { type EventKey, istDate, sortEvents } from "./event-order";
 import { inventoryTransactions, masterProducts, stockLots } from "./inventory.schema";
@@ -14,13 +15,7 @@ import {
   type UnitConversionLine,
   unitConversionNeeded,
 } from "./inventory.service";
-import {
-  type FactorSource,
-  lineStockFactor,
-  normalizeUnit,
-  type PackSpec,
-  STORED_SOURCES,
-} from "./units";
+import { confirmedLineFactor, normalizeUnit } from "./units";
 
 /**
  * Rebuilds items' stock from their history in bill-date order (docs/BILL_ACCURACY_PLAN.md section 2).
@@ -72,16 +67,10 @@ type StockEvent = BillLineEvent | ManualEvent;
 
 export type ReplayResult = { items: number; events: number; salesRecosted: number };
 
-export type ReplayOptions = {
-  /** Unit the manual movements of an item are stored in, when it is not (yet) the stock unit. */
-  manualUnits?: Map<string, string> | undefined;
-};
-
 export async function replayItems(
   tx: Executor,
   businessId: string,
   masterProductIds: Iterable<string>,
-  opts: ReplayOptions = {},
 ): Promise<ReplayResult> {
   const wanted = [...new Set(masterProductIds)].sort();
   if (wanted.length === 0) return { items: 0, events: 0, salesRecosted: 0 };
@@ -107,13 +96,15 @@ export async function replayItems(
   ]);
 
   // Every bill line must convert into its item's stock unit before anything is rebuilt
-  // (docs/CUSTOMER_SPECS_PLAN.md B7):
-  // - a party spec or review choice stored on the line is kept as it was confirmed;
-  // - a same/built-in/item factor follows today's item units, and the line is updated to match;
-  // - a line confirmed before factors were stored uses today's rule, its party spec included.
+  // (docs/CUSTOMER_SPECS_PLAN.md B7, B9): by units.ts confirmedLineFactor, never by the review's rule or
+  // size check. A same/built-in/item factor that follows changed item units is updated on the line.
   const unitsOf = await loadItemUnits(tx, businessId, ids);
   const lineEvents = events.filter((e): e is BillLineEvent => e.kind !== "manual");
-  const specs = await packSpecs(tx, lineEvents);
+  const specs = await loadPackSpecs(
+    tx,
+    businessId,
+    lineEvents.flatMap((l) => (l.productId ? [l.productId] : [])),
+  );
   const factorOf = new Map<string, Decimal>();
   const stuck: Array<UnitConversionLine & { vendorId: string | null }> = [];
   const seen = new Set<string>();
@@ -121,22 +112,16 @@ export async function replayItems(
     const item = items.find((i) => i.id === e.masterProductId);
     if (!item) continue;
     const own = (unitsOf.get(item.id) ?? []).map((r) => ({ unit: r.unit, perUnit: r.perUnit }));
-    let resolved: { factor: Decimal; source: FactorSource } | null;
-    if (e.stockFactor != null && e.stockFactorSource && STORED_SOURCES.has(e.stockFactorSource)) {
-      resolved = { factor: dec(e.stockFactor), source: e.stockFactorSource as FactorSource };
-    } else if (e.stockFactorSource != null) {
-      const live = lineStockFactor(e.unit, item.standardUnit, own, null);
-      resolved = live;
-      const factor = live ? fmt(live.factor, 6) : null;
-      if (live && (factor !== e.stockFactor || live.source !== e.stockFactorSource)) {
+    const spec = packSizeFor(specs, e.productId, e.unit);
+    const resolved = confirmedLineFactor(e, item.standardUnit, own, spec);
+    if (resolved && e.stockFactorSource != null) {
+      const factor = fmt(resolved.factor, 6);
+      if (factor !== e.stockFactor || resolved.source !== e.stockFactorSource) {
         await tx
           .update(billLineItems)
-          .set({ stockFactor: factor, stockFactorSource: live.source })
+          .set({ stockFactor: factor, stockFactorSource: resolved.source })
           .where(eq(billLineItems.id, e.id));
       }
-    } else {
-      const spec = e.productId ? (specs.get(e.productId) ?? null) : null;
-      resolved = lineStockFactor(e.unit, item.standardUnit, own, spec);
     }
     if (resolved) {
       factorOf.set(e.id, resolved.factor);
@@ -155,6 +140,8 @@ export async function replayItems(
       party_id: e.vendorId,
       party_name: null,
       product_id: e.productId,
+      reason: "no_factor",
+      name_size: null,
       vendorId: e.vendorId,
     });
   }
@@ -207,9 +194,9 @@ export async function replayItems(
       await recordStockIncrement(tx, {
         businessId,
         masterProductId: e.masterProductId,
-        // Stored in the item's unit already (or in the unit it had, while that changes).
+        // Stored in the item's unit: a unit change converts these rows before it replays.
         deltaQuantity: e.deltaWeight,
-        quantityUnit: opts.manualUnits?.get(e.masterProductId) ?? unitOf.get(e.masterProductId),
+        quantityUnit: unitOf.get(e.masterProductId),
         vendorId: e.vendorId,
         type: e.type,
         note: e.note,
@@ -458,26 +445,4 @@ function saleGoods(e: BillLineEvent): { value: string; exact: boolean } {
     return { value: fmt(v), exact: true };
   }
   return { value: e.amount, exact: false };
-}
-
-/** Pack specs of the party products on the lines, by product id (only products that have one). */
-async function packSpecs(tx: Executor, lines: BillLineEvent[]): Promise<Map<string, PackSpec>> {
-  const ids = [...new Set(lines.flatMap((l) => (l.productId ? [l.productId] : [])))];
-  const out = new Map<string, PackSpec>();
-  if (ids.length === 0) return out;
-  const rows = await tx
-    .select({
-      id: products.id,
-      packUnit: products.packUnit,
-      packQty: products.packQty,
-      packQtyUnit: products.packQtyUnit,
-    })
-    .from(products)
-    .where(inArray(products.id, ids));
-  for (const r of rows) {
-    if (r.packUnit && r.packQty && r.packQtyUnit) {
-      out.set(r.id, { packUnit: r.packUnit, packQty: r.packQty, packQtyUnit: r.packQtyUnit });
-    }
-  }
-  return out;
 }

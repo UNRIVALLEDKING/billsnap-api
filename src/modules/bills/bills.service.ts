@@ -7,13 +7,10 @@ import { newId } from "../../shared/ids";
 import { dec, fmt, sum } from "../../shared/money";
 import { recordAuditEvent } from "../audit/audit.service";
 import { businesses, users } from "../businesses/businesses.schema";
-import { products, vendors } from "../catalog/catalog.schema";
-import {
-  loadPackSpecs,
-  lockCatalog,
-  resolveProduct,
-  resolveVendor,
-} from "../catalog/catalog.service";
+import { vendors } from "../catalog/catalog.schema";
+import { lockCatalog, resolveProduct, resolveVendor } from "../catalog/catalog.service";
+import { normalizeProductName } from "../catalog/normalize";
+import { loadPackSpecs, packSizeFor, savePackSpec } from "../catalog/pack-specs";
 import { type AllocatedLine, allocateCharges, type FeeSplitBasis } from "../costing/allocate";
 import { unitCost } from "../costing/average";
 import { isOwnParty, normalizeInvoiceNumber, type OwnBusiness } from "../extraction/normalize";
@@ -27,16 +24,22 @@ import { learnPackSizes } from "../inventory/item-units";
 import { replayItems } from "../inventory/replay";
 import {
   builtinFactor,
+  confirmedLineFactor,
   convertUnit,
+  eachProblem,
   type FactorSource,
   getUnitType,
-  lineStockFactor,
+  isMeasureUnit,
   normalizeUnit,
-  stockFactor,
+  type PackSpec,
+  STORED_SOURCES,
+  sizeProblem,
+  specFactor,
 } from "../inventory/units";
 import { chargeBasis, computeConfirmedTotal, diffLines } from "./bills.math";
 import { billFiles, billLineItems, bills, extractions } from "./bills.schema";
 import { type BillView, loadBillViews } from "./bills.view";
+import { movesStock, reviewLine } from "./name-spec";
 
 export const EXTRACT_JOB = "bill.extract"; // handled in worker.ts
 
@@ -261,12 +264,25 @@ export type ConfirmLine = {
   creditRefBillId?: string | null | undefined;
   /**
    * Stock units in 1 line unit, chosen on review (docs/CUSTOMER_SPECS_PLAN.md B7); absent: the rule
-   * decides. With `saveSpec` it also becomes the party product's pack spec, as `packQtyUnit` (default:
+   * decides. With `saveSpec` it also becomes the SKU's size for this unit, as `packQtyUnit` (default:
    * the item's stock unit) per 1 line unit; without, it is for this bill only.
    */
   stockFactor?: string | null | undefined;
   saveSpec?: boolean | undefined;
   packQtyUnit?: string | null | undefined;
+  /**
+   * The size as typed (B10): 1 line unit is `packQty` `packQtyUnit`, and 1 piece `eachQty` `eachQtyUnit`.
+   * A `stockFactor` sent with it must agree, else 422 `size_mismatch`.
+   */
+  packQty?: string | null | undefined;
+  eachQty?: string | null | undefined;
+  eachQtyUnit?: string | null | undefined;
+  /** With `productId`: that SKU under another spelling; the reviewed name's own SKU still wins. */
+  sameSku?: boolean | undefined;
+  /** Edit only: the stored line this one was, by its id in the bill view; see storedCounterparts. */
+  lineId?: string | null | undefined;
+  /** The item unit `stockFactor` was worked out in, when that factor is used; 409 `stock_unit_changed` when it no longer is. */
+  stockUnit?: string | null | undefined;
 };
 export type ConfirmCharge = {
   id: string;
@@ -315,12 +331,162 @@ const invalidLine = (message: string) => new AppError("validation_failed", 422, 
 
 type LineFactor = { factor: string; source: FactorSource } | null;
 
+const MAX_FACTOR = "100000000"; // numeric(14,6)
+
+type StoredLine = typeof billLineItems.$inferSelect;
+
 /**
- * Each linked line's stock factor (docs/CUSTOMER_SPECS_PLAN.md B7), stored on the line and kept by
- * replay. A factor sent on the line is used as it is ("manual"), and with `save_spec` it also becomes
- * the party product's pack spec ("customer"). Otherwise the rule decides: same unit, built-in, the
- * party's spec, the item's own units. 422 `unit_conversion_needed` lists every line with no factor by
- * its index in the request, naming the item and the party.
+ * Each edited line's stored counterpart when it is still the same line: same party, normalized name, unit
+ * and item. The counterpart is found by `line_id` (of this bill; any other is ignored), else by that name,
+ * unit and item when they are unique on both sides. A stored line is nobody's twice.
+ */
+function storedCounterparts(
+  bill: BillRow,
+  stored: StoredLine[],
+  vendorId: string,
+  lines: Array<{
+    lineId?: string | null | undefined;
+    description: string;
+    unit: string;
+    masterProductId: string | null;
+  }>,
+): Array<StoredLine | null> {
+  const keyOf = (description: string, unit: string, itemId: string | null) =>
+    JSON.stringify([
+      normalizeProductName(description) || description.trim().toLowerCase(),
+      normalizeUnit(unit),
+      itemId,
+    ]);
+  const before = stored.map((s) => keyOf(s.descriptionRaw, s.unit, s.masterProductId));
+  const now = lines.map((l) => keyOf(l.description, l.unit, l.masterProductId));
+  const claimed = new Set<number>();
+  const named = lines.map((l) => {
+    const at = stored.findIndex((s) => s.id === l.lineId);
+    if (at < 0 || claimed.has(at)) return -1;
+    claimed.add(at);
+    return at;
+  });
+  return lines.map((_, i) => {
+    const key = now[i] as string;
+    let at = named[i] as number;
+    if (at < 0) {
+      at = before.indexOf(key);
+      const unique = at === before.lastIndexOf(key) && now.indexOf(key) === now.lastIndexOf(key);
+      if (at < 0 || !unique || claimed.has(at)) return null;
+    }
+    const line = stored[at] as StoredLine;
+    const sameParty = (line.vendorId ?? bill.vendorId) === vendorId;
+    return sameParty && before[at] === key ? line : null;
+  });
+}
+
+type SentSize = {
+  unit: string;
+  stockFactor: string | null;
+  packQty: string | null;
+  packQtyUnit: string | null;
+  eachQty: string | null;
+  eachQtyUnit: string | null;
+  saveSpec: boolean;
+};
+
+/**
+ * What a person answered on a line (docs/CUSTOMER_SPECS_PLAN.md B9, B10): its factor, and the size to
+ * save when asked to. A typed size decides the factor; a factor sent with it only has to agree.
+ */
+function answeredSize(
+  index: number,
+  l: SentSize,
+  item: { displayName: string; standardUnit: string },
+  itemUnits: ReadonlyArray<{ unit: string; perUnit: string }>,
+): { line: NonNullable<LineFactor>; save: PackSpec | null } {
+  const stockUnit = item.standardUnit;
+  const unit = normalizeUnit(l.unit);
+  const piece = eachProblem(l.eachQty, l.eachQtyUnit);
+  if (piece) throw invalidLine(piece);
+  const size: PackSpec = {
+    packUnit: unit,
+    packQty: l.packQty ?? "1",
+    packQtyUnit: normalizeUnit(l.packQtyUnit ?? stockUnit),
+    eachQty: l.eachQty,
+    eachQtyUnit: l.eachQtyUnit,
+  };
+  const cantExpress = () =>
+    invalidLine(`pack_qty_unit ${size.packQtyUnit} can't express a ${unit} of ${item.displayName}`);
+
+  let factor = l.stockFactor;
+  if (l.packQty != null) {
+    const worked = specFactor(size, stockUnit, itemUnits);
+    if (!worked || !dec(fmt(worked, 6)).gt(0) || worked.gte(MAX_FACTOR)) throw cantExpress();
+    if (factor != null) {
+      // The last of 6 places, as either side may have rounded it.
+      const slack = dec("0.000002").plus(worked.mul("0.000001"));
+      if (dec(factor).minus(worked).abs().gt(slack)) {
+        throw new AppError(
+          "size_mismatch",
+          422,
+          `${dec(l.packQty).toFixed()} ${size.packQtyUnit} is ${dec(fmt(worked, 6)).toFixed()} ${stockUnit} of ${item.displayName}, not ${dec(factor).toFixed()}`,
+          {},
+          { lines: [index] },
+        );
+      }
+    }
+    factor = fmt(worked, 6);
+  }
+  if (factor == null) throw invalidLine("a size needs pack_qty or stock_factor");
+  factor = fmt(factor, 6);
+
+  const builtin = builtinFactor(unit, stockUnit);
+  if (builtin && isMeasureUnit(unit)) {
+    if (l.saveSpec || factor !== fmt(builtin, 6)) {
+      throw invalidLine(
+        `1 ${unit} is always ${builtin.toFixed()} ${stockUnit}; it can't take another size`,
+      );
+    }
+    // The built-in factor, not a choice: replay follows it through a unit change.
+    const source = unit === normalizeUnit(stockUnit) ? "same" : "builtin";
+    return { line: { factor, source }, save: null };
+  }
+  if (!l.saveSpec) return { line: { factor, source: "manual" }, save: null };
+
+  if (l.packQty == null) {
+    // Only a factor was sent: the size is that factor, said in pack_qty_unit.
+    const per = specFactor(size, stockUnit, itemUnits);
+    if (!per?.gt(0)) throw cantExpress();
+    size.packQty = fmt(dec(factor).div(per), 6);
+    if (!dec(size.packQty).gt(0) || dec(size.packQty).gte(MAX_FACTOR)) throw cantExpress();
+  }
+  const problem = sizeProblem(size, stockUnit);
+  if (problem) throw invalidLine(problem);
+  return { line: { factor, source: "customer" }, save: size };
+}
+
+const sameAmount = (qtyA: string, unitA: string, qtyB: string, unitB: string): boolean => {
+  const perB = builtinFactor(unitB, unitA);
+  return !!perB && fmt(qtyA, 6) === fmt(dec(qtyB).mul(perB), 6);
+};
+
+/** Whether two typed sizes are one size: 200 g is 0.2 kg. */
+function sameSize(a: PackSpec, b: PackSpec): boolean {
+  if (!sameAmount(a.packQty, a.packQtyUnit, b.packQty, b.packQtyUnit)) return false;
+  if (a.eachQty == null || b.eachQty == null) return a.eachQty == null && b.eachQty == null;
+  return sameAmount(a.eachQty, a.eachQtyUnit as string, b.eachQty, b.eachQtyUnit as string);
+}
+
+/**
+ * Each linked line's stock factor (docs/CUSTOMER_SPECS_PLAN.md B7, B9), stored on the line and kept by
+ * replay. A size or factor sent on the line is used ("manual"), and with `save_spec` it also becomes
+ * the SKU's size for that unit ("customer"); a measure with a built-in factor takes neither. Two lines
+ * saving different sizes for one SKU and unit: 422 `sku_size_conflict`. Otherwise name-spec.ts
+ * reviewLine decides. 422 `unit_conversion_needed` lists every line with no factor, or with a size in
+ * its name still to answer, by its index in the request, naming the item and the party.
+ *
+ * On an edit, a line with a stored counterpart and no size to save keeps that line's factor and source,
+ * skipping the rule and the size check, whether or not the client resends the factor. One stored before
+ * factors were is stored with what replay counts for it, taken before this request saves any size.
+ *
+ * 409 `stock_unit_changed` when a factor that would be used was worked out in a unit the item no longer
+ * has; the caller's transaction then rolls back, so nothing of the request is written.
  */
 async function lineFactors(
   db: Executor,
@@ -328,15 +494,23 @@ async function lineFactors(
   billId: string,
   party: { id: string | null; name: string },
   lines: Array<{
+    description: string;
     unit: string;
+    stockUnit: string | null;
+    movesStock: boolean;
     masterProductId: string | null;
     productId: string;
     productCreated: boolean;
     stockFactor: string | null;
     saveSpec: boolean;
+    packQty: string | null;
     packQtyUnit: string | null;
+    eachQty: string | null;
+    eachQtyUnit: string | null;
     /** A credit not in stock moves no stock, so it never needs a factor. */
     required: boolean;
+    /** Edit: the stored line this still is. */
+    stored: StoredLine | null;
   }>,
 ): Promise<LineFactor[]> {
   const ids = [...new Set(lines.flatMap((l) => (l.masterProductId ? [l.masterProductId] : [])))];
@@ -354,32 +528,74 @@ async function lineFactors(
   const ownOf = (itemId: string) =>
     (unitsOf.get(itemId) ?? []).map((r) => ({ unit: r.unit, perUnit: r.perUnit }));
 
-  // Sizes chosen on review and saved for the party come first, so other lines of it use them too.
-  for (const l of lines) {
+  // Untouched lines of an edit keep what they have, before any size of this request is saved.
+  const sizesBefore = await loadPackSpecs(
+    db,
+    businessId,
+    lines.flatMap((l) => (l.stored?.productId ? [l.stored.productId] : [])),
+  );
+  for (const [index, l] of lines.entries()) {
     const item = items.find((i) => i.id === l.masterProductId);
-    if (!item || l.stockFactor == null || !l.saveSpec) continue;
-    const packUnit = normalizeUnit(l.unit);
-    if (builtinFactor(packUnit, item.standardUnit)) {
-      throw invalidLine(
-        `save_spec needs a pack unit: 1 ${packUnit} is always the same amount of ${item.standardUnit}`,
+    const was = l.stored;
+    if (!item || !was || l.saveSpec || l.packQty != null) continue;
+    // A line that only now moves stock was never checked, unless a person chose its size.
+    const chosen = STORED_SOURCES.has(was.stockFactorSource ?? "");
+    if (l.movesStock && !movesStock(was) && !chosen) continue;
+    let kept: LineFactor;
+    if (was.stockFactor != null && was.stockFactorSource != null) {
+      kept = { factor: was.stockFactor, source: was.stockFactorSource as FactorSource };
+    } else {
+      const size = packSizeFor(sizesBefore, was.productId, was.unit);
+      const found = confirmedLineFactor(was, item.standardUnit, ownOf(item.id), size);
+      if (!found) continue;
+      kept = { factor: fmt(found.factor, 6), source: found.source };
+    }
+    // The same factor sent back is no change; another one is the person's.
+    if (l.stockFactor != null && fmt(l.stockFactor, 6) !== fmt(kept.factor, 6)) continue;
+    out[index] = kept;
+  }
+
+  for (const [index, l] of lines.entries()) {
+    const item = items.find((i) => i.id === l.masterProductId);
+    if (!item || l.stockUnit == null || out[index]) continue;
+    if (l.stockFactor == null && l.packQty == null) continue; // no factor to guard
+    if (normalizeUnit(l.stockUnit) !== normalizeUnit(item.standardUnit)) {
+      throw new AppError(
+        "stock_unit_changed",
+        409,
+        `${item.displayName} is counted in ${item.standardUnit} now; choose the size again`,
       );
     }
-    const qtyUnit = normalizeUnit(l.packQtyUnit ?? item.standardUnit);
-    const perQtyUnit = stockFactor(qtyUnit, item.standardUnit, ownOf(item.id));
-    if (!perQtyUnit?.gt(0) || qtyUnit === packUnit) {
-      throw invalidLine(
-        `pack_qty_unit ${qtyUnit} can't express a ${packUnit} of ${item.displayName}`,
-      );
-    }
-    await db
-      .update(products)
-      .set({
-        packUnit,
-        packQty: fmt(dec(l.stockFactor).div(perQtyUnit), 6),
-        packQtyUnit: qtyUnit,
-        updatedAt: new Date(),
-      })
-      .where(eq(products.id, l.productId));
+  }
+
+  // Sizes chosen on review and saved for the SKU come first, so other lines of it use them too.
+  const saves = new Map<string, { productId: string; sizes: PackSpec[]; indices: number[] }>();
+  for (const [index, l] of lines.entries()) {
+    const item = items.find((i) => i.id === l.masterProductId);
+    if (!item || out[index] || (l.stockFactor == null && l.packQty == null)) continue;
+    const { line, save } = answeredSize(index, l, item, ownOf(item.id));
+    out[index] = line;
+    if (!save) continue;
+    const sku = JSON.stringify([l.productId, save.packUnit]);
+    const saving = saves.get(sku) ?? { productId: l.productId, sizes: [], indices: [] };
+    saving.sizes.push(save);
+    saving.indices.push(index);
+    saves.set(sku, saving);
+  }
+  const conflicting = [...saves.values()].filter(({ sizes }) =>
+    sizes.some((size) => !sameSize(sizes[0] as PackSpec, size)),
+  );
+  if (conflicting.length > 0) {
+    throw new AppError(
+      "sku_size_conflict",
+      422,
+      "Two lines give the same name and unit different sizes; keep one",
+      {},
+      { lines: conflicting.flatMap((c) => c.indices).sort((a, b) => a - b) },
+    );
+  }
+  for (const { productId, sizes } of saves.values()) {
+    await savePackSpec(db, businessId, productId, sizes[0] as PackSpec);
   }
   const specs = await loadPackSpecs(
     db,
@@ -391,16 +607,15 @@ async function lineFactors(
   for (const [index, l] of lines.entries()) {
     const item = items.find((i) => i.id === l.masterProductId);
     if (!item) continue;
-    if (l.stockFactor != null) {
-      out[index] = { factor: fmt(l.stockFactor, 6), source: l.saveSpec ? "customer" : "manual" };
-      continue;
-    }
-    const found = lineStockFactor(
-      l.unit,
-      item.standardUnit,
-      ownOf(item.id),
-      specs.get(l.productId) ?? null,
-    );
+    if (out[index]) continue; // kept, or answered on review
+    const { found, nameSize } = reviewLine({
+      description: l.description,
+      lineUnit: l.unit,
+      stockUnit: item.standardUnit,
+      itemUnits: ownOf(item.id),
+      partySpec: packSizeFor(specs, l.productId, l.unit),
+      movesStock: l.movesStock,
+    });
     if (found) {
       out[index] = { factor: fmt(found.factor, 6), source: found.source };
       continue;
@@ -416,6 +631,8 @@ async function lineFactors(
       party_id: party.id,
       party_name: party.name,
       product_id: l.productCreated ? null : l.productId,
+      reason: nameSize ? "size_in_name" : "no_factor",
+      name_size: nameSize,
     });
   }
   if (stuck.length > 0) throw unitConversionNeeded(stuck);
@@ -496,20 +713,37 @@ async function writeReviewedBill(
     productCreated: boolean;
     masterProductId: string | null;
   }> = [];
+  // A SKU this request creates has no id to offer until the request is saved, for any of its lines.
+  const createdSkus = new Set<string>();
   for (const l of input.lines) {
     const product = await resolveProduct(db, ctx.businessId, vendorId, {
       productId: l.productId,
+      sameSku: l.sameSku,
       description: l.description,
       unit: l.unit,
       hsnSac: l.hsnSac,
       masterProductId: l.masterProductId,
     });
+    if (product.created) createdSkus.add(product.id);
     resolved.push({
       productId: product.id,
-      productCreated: product.created,
+      productCreated: createdSkus.has(product.id),
       masterProductId: l.masterProductId ?? product.masterProductId ?? null,
     });
   }
+  // An edit keeps an untouched line's size, whatever the client sends back.
+  const storedLines = opts.firstConfirm
+    ? []
+    : await db
+        .select()
+        .from(billLineItems)
+        .where(and(eq(billLineItems.businessId, ctx.businessId), eq(billLineItems.billId, billId)));
+  const counterparts = storedCounterparts(
+    bill,
+    storedLines,
+    vendorId,
+    input.lines.map((l, i) => ({ ...l, masterProductId: resolved[i]?.masterProductId ?? null })),
+  );
   // Every line must convert into its item's stock unit; the whole confirm rolls back otherwise.
   const factors = await lineFactors(
     db,
@@ -519,27 +753,48 @@ async function writeReviewedBill(
     input.lines.map((l, i) => {
       const r = resolved[i] as (typeof resolved)[number];
       return {
+        description: l.description,
         unit: l.unit,
+        stockUnit: l.stockUnit ?? null,
+        movesStock: movesStock(l),
         masterProductId: r.masterProductId,
         productId: r.productId,
         productCreated: r.productCreated,
         stockFactor: l.stockFactor ?? null,
         saveSpec: l.saveSpec === true,
+        packQty: l.packQty ?? null,
         packQtyUnit: l.packQtyUnit ?? null,
+        eachQty: l.eachQty ?? null,
+        eachQtyUnit: l.eachQtyUnit ?? null,
         required: !(isCredit(l) && l.creditInStock === false),
+        stored: counterparts[i] ?? null,
       };
     }),
   );
   if (input.type === "purchase") {
+    // An edit that leaves a line's packs alone teaches nothing: a later bill may have taught since.
+    const packsUnchanged = (l: ConfirmLine, was: StoredLine | null | undefined) =>
+      !!was &&
+      bill.type === "purchase" &&
+      was.lineKind === "goods" &&
+      was.packCount != null &&
+      l.packCount != null &&
+      dec(was.packCount).eq(l.packCount) &&
+      dec(was.quantity).eq(l.quantity) &&
+      normalizeUnit(was.packUnit) === normalizeUnit(l.packUnit);
     await learnPackSizes(
       db,
       ctx.businessId,
       input.lines.map((l, i) => ({
-        masterProductId: isCredit(l) ? null : (resolved[i]?.masterProductId ?? null),
+        masterProductId:
+          isCredit(l) || packsUnchanged(l, counterparts[i])
+            ? null
+            : (resolved[i]?.masterProductId ?? null),
         quantity: l.quantity,
         unit: l.unit,
         packCount: l.packCount ?? null,
         packUnit: l.packUnit ?? null,
+        stockFactor: factors[i]?.factor ?? null,
       })),
     );
   }
@@ -605,7 +860,8 @@ async function writeReviewedBill(
     const a = credit ? null : (alloc.lines[goodsIndex++] as AllocatedLine);
     const purchase = input.type === "purchase";
     rows.push({
-      id: newId(),
+      // The same line keeps its id, so a repeated edit still finds it by line_id.
+      id: counterparts[position]?.id ?? newId(),
       businessId: ctx.businessId,
       billId,
       position,

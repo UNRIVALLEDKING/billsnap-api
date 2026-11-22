@@ -164,6 +164,8 @@ describe("unit conversion at confirm", () => {
         party_id: null,
         party_name: `Krishna ${run}`,
         product_id: null,
+        reason: "no_factor",
+        name_size: null,
       },
     ]);
     const bill = (await (await app.request(`/v1/bills/${billId}`, { headers })).json()) as Json;

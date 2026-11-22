@@ -6,6 +6,7 @@ import {
   numeric,
   pgEnum,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   unique,
@@ -77,7 +78,8 @@ export const products = pgTable(
     masterProductId: uuid("master_product_id"),
     /**
      * This party's pack size for the item (docs/CUSTOMER_SPECS_PLAN.md B7): 1 `pack_unit` holds
-     * `pack_qty` `pack_qty_unit`, e.g. 1 box = 0.2 kg. All three set, or all null.
+     * `pack_qty` `pack_qty_unit`, e.g. 1 box = 0.2 kg. All three set, or all null. Since B10 only a mirror
+     * of the latest product_pack_specs row, for an older image during a deploy: never read as the size.
      */
     packUnit: text("pack_unit"),
     packQty: numeric("pack_qty", { precision: 14, scale: 6 }),
@@ -110,6 +112,31 @@ export const productAliases = pgTable(
   (t) => [
     unique("product_aliases_vendor_norm_uq").on(t.vendorId, t.aliasNorm),
     index("product_aliases_product_idx").on(t.productId),
+  ],
+);
+
+/**
+ * A SKU's size per invoice unit (docs/CUSTOMER_SPECS_PLAN.md B10): 1 `pack_unit` holds `pack_qty`
+ * `pack_qty_unit`, and 1 piece of it is `each_qty` `each_qty_unit` (1 small box = 6 pcs, 1 piece = 200 g).
+ * The piece size is this SKU's, never the stock item's.
+ */
+export const productPackSpecs = pgTable(
+  "product_pack_specs",
+  {
+    productId: uuid("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    businessId: businessId(),
+    packUnit: text("pack_unit").notNull(),
+    packQty: numeric("pack_qty", { precision: 14, scale: 6 }).notNull(),
+    packQtyUnit: text("pack_qty_unit").notNull(),
+    eachQty: numeric("each_qty", { precision: 14, scale: 6 }),
+    eachQtyUnit: text("each_qty_unit"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ name: "product_pack_specs_pk", columns: [t.productId, t.packUnit] }),
+    index("product_pack_specs_business_idx").on(t.businessId),
   ],
 );
 
