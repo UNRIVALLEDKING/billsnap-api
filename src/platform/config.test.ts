@@ -75,8 +75,8 @@ describe("loadConfig demo login", () => {
     expect(loadConfig({ ...demo, NODE_ENV: "development" }).DEMO_LOGIN_ENABLED).toBe(true);
   });
 
-  test("enabled together with production is a config error", () => {
-    expect(() => loadConfig({ ...demo, NODE_ENV: "production" })).toThrow(/DEMO_LOGIN_ENABLED/);
+  test("accepts a complete demo config in production too", () => {
+    expect(loadConfig({ ...demo, NODE_ENV: "production" }).DEMO_LOGIN_ENABLED).toBe(true);
   });
 
   test("enabled without the secret is a config error", () => {

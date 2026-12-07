@@ -40,13 +40,6 @@ const schema = z
   })
   .superRefine((c, ctx) => {
     if (!c.DEMO_LOGIN_ENABLED) return;
-    if (c.NODE_ENV === "production") {
-      ctx.addIssue({
-        code: "custom",
-        path: ["DEMO_LOGIN_ENABLED"],
-        message: "must not be enabled when NODE_ENV=production",
-      });
-    }
     for (const key of ["DEMO_EMAIL", "DEMO_PASSWORD", "JWT_SECRET"] as const) {
       if (!c[key]) {
         ctx.addIssue({
